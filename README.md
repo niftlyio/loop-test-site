@@ -4,6 +4,8 @@ A throwaway Astro website for a made-up bakery. Niftly uses it as the target whe
 
 Nothing here is real: the business, phone number and address are placeholders.
 
+Live at <https://loop-test-site.vercel.app/>, deployed by Vercel from `main`.
+
 ## Run it
 
     pnpm install
