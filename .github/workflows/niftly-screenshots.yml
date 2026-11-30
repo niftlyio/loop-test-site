@@ -1,0 +1,335 @@
+# Niftly canvas screenshots. Copy to .github/workflows/niftly-screenshots.yml on the default branch
+# of each website's repository.
+#
+# It photographs every page of the website at desktop and phone width and saves the pictures as
+# artifacts of the run. The Niftly portal fetches them through the Niftly GitHub App and shows
+# them on the website's canvas. Nothing is sent anywhere from here and no secret is needed.
+#
+# When it runs:
+#   - when the portal asks (someone pressed "Refresh" on the canvas);
+#   - after a successful production deployment, so the canvas follows the live website;
+#   - on a push to the default branch, but only when the repository variable
+#     NIFTLY_CANVAS_FROM_BUILD is "true": for a website with no live address, which is built and
+#     served on the runner instead.
+#
+# Where it looks: the address the portal sends, else the repository variable NIFTLY_LIVE_URL,
+# else the site is built (`build` script) and served from its output folder.
+#
+# Setup for each repository:
+#   1. Give the Niftly GitHub App "Actions: read and write" and subscribe it to "Workflow run".
+#   2. Set the repository variable NIFTLY_LIVE_URL to the website's live address, or, for a
+#      website that has none, NIFTLY_CANVAS_FROM_BUILD to "true".
+#   3. Commit this file.
+#
+# The manifest format and artifact names are read by src/lib/canvas/manifest.ts in the portal.
+# Change them there too, and raise the version.
+
+name: Niftly screenshots
+
+on:
+  workflow_dispatch:
+    inputs:
+      capture_code:
+        description: "Set by the Niftly portal. Leave empty when running by hand."
+        required: false
+        default: ""
+      live_url:
+        description: "The website's live address. Empty uses NIFTLY_LIVE_URL, or builds the site."
+        required: false
+        default: ""
+  deployment_status:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: niftly-screenshots
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    # A deployment counts once it has succeeded in production. A push counts only for a website
+    # that is photographed from its build.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'deployment_status'
+          && github.event.deployment_status.state == 'success'
+          && contains(fromJSON('["production","Production"]'), github.event.deployment.environment))
+      || (github.event_name == 'push' && vars.NIFTLY_CANVAS_FROM_BUILD == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CAPTURE_CODE: ${{ inputs.capture_code }}
+      LIVE_URL: ${{ inputs.live_url || vars.NIFTLY_LIVE_URL }}
+      MAX_PAGES: "40"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build the site (only when there is no live address)
+        if: env.LIVE_URL == ''
+        run: |
+          corepack enable
+          if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile && pnpm run build
+          elif [ -f yarn.lock ]; then yarn install --immutable && yarn run build
+          else npm ci && npm run build
+          fi
+
+      - name: Install the camera
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p niftly && cd niftly
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund playwright@1 sharp@0.34
+          npx playwright install --with-deps chromium
+
+      - name: Photograph every page
+        working-directory: ${{ runner.temp }}/niftly
+        env:
+          SITE_DIR: ${{ github.workspace }}
+        run: |
+          cat > capture.mjs <<'NIFTLY_CAPTURE'
+          import { createServer } from "node:http";
+          import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+          import { extname, join, normalize, resolve, sep } from "node:path";
+          import { chromium } from "playwright";
+          import sharp from "sharp";
+
+          const MAX_PAGES = Number(process.env.MAX_PAGES || 40);
+          const MAX_PAGE_HEIGHT = 30000; // CSS pixels; anything below this line is left out
+          const VIEWPORTS = [
+            { name: "desktop", width: 1440, height: 900, scale: 1, slice: 2000 },
+            { name: "phone", width: 390, height: 844, scale: 2, slice: 1500 },
+          ];
+          const BATCHES = 4;
+          const BATCH_BYTES = 90 * 1024 * 1024;
+
+          const TYPES = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript",
+            ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg", ".webp": "image/webp", ".avif": "image/avif", ".gif": "image/gif",
+            ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2", ".txt": "text/plain", ".xml": "application/xml" };
+
+          function htmlPagesIn(root) {
+            const found = [];
+            const walk = (dir) => {
+              for (const name of readdirSync(dir)) {
+                const full = join(dir, name);
+                if (statSync(full).isDirectory()) walk(full);
+                else if (name.endsWith(".html") && name !== "404.html") {
+                  const rel = full.slice(root.length).split(sep).join("/");
+                  found.push(rel.replace(/index\.html$/, "").replace(/\.html$/, "") || "/");
+                }
+              }
+            };
+            walk(root);
+            return found;
+          }
+
+          // With no live address, serve what the build produced.
+          async function serveBuild() {
+            const site = process.env.SITE_DIR;
+            const root = ["dist", "out", "build", "_site", "public"].map((d) => resolve(site, d)).find((d) => existsSync(join(d, "index.html")));
+            if (!root) throw new Error("No live address was given and the build left no index.html in dist, out, build, _site or public.");
+            const server = createServer((req, res) => {
+              const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname));
+              const candidates = [join(root, path), join(root, path, "index.html"), join(root, `${path}.html`)];
+              const file = candidates.find((c) => c.startsWith(root) && existsSync(c) && statSync(c).isFile());
+              if (!file) { res.writeHead(404).end("Not found"); return; }
+              res.writeHead(200, { "content-type": TYPES[extname(file)] || "application/octet-stream" }).end(readFileSync(file));
+            });
+            await new Promise((done) => server.listen(4173, "127.0.0.1", done));
+            return { base: "http://127.0.0.1:4173", paths: htmlPagesIn(root), close: () => server.close() };
+          }
+
+          async function sitemapPaths(base) {
+            const seen = new Set();
+            const read = async (url, depth) => {
+              if (depth > 2) return;
+              const res = await fetch(url, { redirect: "follow" }).catch(() => null);
+              if (!res || !res.ok) return;
+              const xml = await res.text();
+              for (const [, loc] of xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)) {
+                let target;
+                try { target = new URL(loc.replace(/&amp;/g, "&")); } catch { continue; }
+                if (target.origin !== new URL(base).origin) continue;
+                if (target.pathname.endsWith(".xml")) await read(target.href, depth + 1);
+                else seen.add(target.pathname);
+              }
+            };
+            await read(`${base}/sitemap.xml`, 0);
+            if (seen.size === 0) await read(`${base}/sitemap-index.xml`, 0);
+            return [...seen];
+          }
+
+          // A website with no sitemap: follow the links on its home page, and on the pages those lead to.
+          async function linkedPaths(browser, base) {
+            const origin = new URL(base).origin;
+            const found = new Set(["/"]);
+            let frontier = ["/"];
+            for (let depth = 0; depth < 2 && found.size < MAX_PAGES; depth += 1) {
+              const next = [];
+              for (const path of frontier) {
+                const page = await browser.newPage();
+                try {
+                  await page.goto(origin + path, { waitUntil: "domcontentloaded", timeout: 30000 });
+                  const hrefs = await page.$$eval("a[href]", (links) => links.map((a) => a.href));
+                  for (const href of hrefs) {
+                    let target;
+                    try { target = new URL(href); } catch { continue; }
+                    if (target.origin !== origin || /\.[a-z0-9]{2,5}$/i.test(target.pathname)) continue;
+                    if (!found.has(target.pathname) && found.size < MAX_PAGES) { found.add(target.pathname); next.push(target.pathname); }
+                  }
+                } catch { /* a page that will not load is simply not followed */ } finally { await page.close(); }
+              }
+              frontier = next;
+            }
+            return [...found];
+          }
+
+          function tidy(paths) {
+            const clean = new Set();
+            for (const raw of paths) {
+              let path = raw.split(/[?#]/)[0];
+              if (!path.startsWith("/") || /\s/.test(path)) continue;
+              if (path.length > 1) path = path.replace(/\/+$/, "");
+              if (path.length <= 300) clean.add(path || "/");
+            }
+            // The home page first, then the rest by name: the same order every time.
+            return [...clean].sort((a, b) => (a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b))).slice(0, MAX_PAGES);
+          }
+
+          const browser = await chromium.launch();
+          let base = (process.env.LIVE_URL || "").trim().replace(/\/+$/, "");
+          let source = "live";
+          let paths = [];
+          let served = null;
+          if (base) {
+            if (!/^https:\/\//.test(base)) throw new Error("The live address must start with https://");
+            paths = await sitemapPaths(base);
+            if (paths.length === 0) paths = await linkedPaths(browser, base);
+          } else {
+            served = await serveBuild();
+            base = served.base;
+            source = "build";
+            paths = served.paths;
+          }
+          paths = tidy(paths);
+          if (paths.length === 0) throw new Error("No pages were found to photograph.");
+          console.log(`Photographing ${paths.length} page(s) from ${source === "live" ? base : "the build"}.`);
+
+          for (let batch = 1; batch <= BATCHES; batch += 1) mkdirSync(`out/shots-${batch}`, { recursive: true });
+          mkdirSync("out/manifest", { recursive: true });
+          let batch = 1;
+          let batchBytes = 0;
+          const pages = [];
+
+          for (const [index, path] of paths.entries()) {
+            const entry = { path, title: "", shots: [] };
+            for (const viewport of VIEWPORTS) {
+              const context = await browser.newContext({
+                viewport: { width: viewport.width, height: viewport.height },
+                deviceScaleFactor: viewport.scale,
+                isMobile: viewport.name === "phone",
+                hasTouch: viewport.name === "phone",
+                reducedMotion: "reduce",
+              });
+              const page = await context.newPage();
+              try {
+                const response = await page.goto(base + path, { waitUntil: "load", timeout: 45000 });
+                if (!response || response.status() >= 400) throw new Error(`status ${response ? response.status() : "none"}`);
+                await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
+                // Scroll to the bottom and back so pictures that load late have loaded.
+                await page.evaluate(async () => {
+                  for (let y = 0; y < document.documentElement.scrollHeight; y += 600) { window.scrollTo(0, y); await new Promise((r) => setTimeout(r, 60)); }
+                  window.scrollTo(0, 0);
+                });
+                await page.waitForTimeout(400);
+                if (!entry.title) entry.title = (await page.title()).slice(0, 200);
+                const height = Math.min(await page.evaluate(() => Math.ceil(document.documentElement.scrollHeight)), MAX_PAGE_HEIGHT);
+                const tiles = [];
+                for (let top = 0, tile = 0; top < height; top += viewport.slice, tile += 1) {
+                  const sliceHeight = Math.min(viewport.slice, height - top);
+                  const png = await page.screenshot({ fullPage: true, clip: { x: 0, y: top, width: viewport.width, height: sliceHeight } });
+                  const webp = await sharp(png).webp({ quality: 80 }).toBuffer({ resolveWithObject: true });
+                  const file = `p${String(index).padStart(3, "0")}-${viewport.name}-${tile}.webp`;
+                  if (batchBytes + webp.data.length > BATCH_BYTES && batch < BATCHES) { batch += 1; batchBytes = 0; }
+                  batchBytes += webp.data.length;
+                  writeFileSync(`out/shots-${batch}/${file}`, webp.data);
+                  tiles.push({ file, y: top * viewport.scale, width: webp.info.width, height: webp.info.height });
+                }
+                // Put each slice exactly under the one before, whatever rounding the browser did.
+                let y = 0;
+                for (const tile of tiles) { tile.y = y; y += tile.height; }
+                if (tiles.length) entry.shots.push({ viewport: viewport.name, tiles });
+              } catch (error) {
+                console.log(`Skipped ${path} at ${viewport.name} width: ${error.message}`);
+              } finally {
+                await context.close();
+              }
+            }
+            if (entry.shots.length) pages.push(entry);
+          }
+
+          await browser.close();
+          if (served) served.close();
+          if (pages.length === 0) throw new Error("No page could be photographed.");
+
+          writeFileSync("out/manifest/manifest.json", JSON.stringify({
+            version: 1,
+            capture_code: process.env.CAPTURE_CODE || null,
+            commit: process.env.GITHUB_SHA,
+            source,
+            pages,
+          }, null, 2));
+          console.log(`Done: ${pages.length} page(s).`);
+          NIFTLY_CAPTURE
+          node capture.mjs
+
+      - name: Save the list of pages
+        uses: actions/upload-artifact@v4
+        with:
+          name: niftly-canvas-manifest
+          path: ${{ runner.temp }}/niftly/out/manifest/manifest.json
+          retention-days: 3
+
+      - name: Save the pictures (1)
+        uses: actions/upload-artifact@v4
+        with:
+          name: niftly-canvas-shots-1
+          path: ${{ runner.temp }}/niftly/out/shots-1/
+          retention-days: 3
+          compression-level: 0
+
+      - name: Save the pictures (2)
+        uses: actions/upload-artifact@v4
+        with:
+          name: niftly-canvas-shots-2
+          path: ${{ runner.temp }}/niftly/out/shots-2/
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Save the pictures (3)
+        uses: actions/upload-artifact@v4
+        with:
+          name: niftly-canvas-shots-3
+          path: ${{ runner.temp }}/niftly/out/shots-3/
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Save the pictures (4)
+        uses: actions/upload-artifact@v4
+        with:
+          name: niftly-canvas-shots-4
+          path: ${{ runner.temp }}/niftly/out/shots-4/
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: ignore
